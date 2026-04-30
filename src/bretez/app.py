@@ -407,6 +407,10 @@ def _load_feature_tensor(path: Path) -> torch.Tensor:
         data = torch.load(path, mmap=True, **kwargs)
     except TypeError:
         data = torch.load(path, **kwargs)
+    except RuntimeError as error:
+        if "mmap can only be used" not in str(error):
+            raise
+        data = torch.load(path, **kwargs)
 
     if isinstance(data, torch.Tensor):
         tensor = data

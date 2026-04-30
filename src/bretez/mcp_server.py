@@ -69,11 +69,28 @@ def build_mcp(project_path: str | Path = DEFAULT_PROJECT_PATH) -> FastMCP:
         return store.add_entity("vertices", {"u": u, "v": v, "geocoords": geocoords, "altitude": altitude})
 
     @mcp.tool()
-    def add_line(vertex_ids: list[str], vertical: bool = False, horizontal: bool = False, length: float | None = None) -> dict[str, Any]:
-        """Add a line from existing vertex ids."""
+    def add_line(
+        vertex_ids: list[str],
+        classification_id: str = "road",
+        stroke_width: float = 8.0,
+        vertical: bool = False,
+        horizontal: bool = False,
+        length: float | None = None,
+    ) -> dict[str, Any]:
+        """Add a labeled training line from existing vertex ids."""
         if len(vertex_ids) < 2:
             raise ValueError("A line needs at least two vertex ids.")
-        return store.add_entity("lines", {"vertex_ids": vertex_ids, "vertical": vertical, "horizontal": horizontal, "length": length})
+        return store.add_entity(
+            "lines",
+            {
+                "vertex_ids": vertex_ids,
+                "classification_id": classification_id,
+                "stroke_width": stroke_width,
+                "vertical": vertical,
+                "horizontal": horizontal,
+                "length": length,
+            },
+        )
 
     @mcp.tool()
     def add_face(

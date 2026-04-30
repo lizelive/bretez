@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -34,7 +35,9 @@ def extract_features(
     logger.info("Extracting DINO features from image size %s", image.size)
     model = Backbone(model_name=model_name, device=device, batch_size=batch_size)
     features = model.process_image(image)
-    torch.save(features, output)
+    temporary_output = output.with_suffix(output.suffix + ".tmp")
+    torch.save(features, temporary_output)
+    os.replace(temporary_output, output)
 
     metadata = {
         "output_path": str(output),

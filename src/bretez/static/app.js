@@ -14,6 +14,8 @@ const app = {
   drag: null,
   pendingLine: null,
   pendingFace: [],
+  activeJobIds: new Set(),
+  jobTimers: new Map(),
   lastPointer: { x: 0, y: 0 },
   viewportTimer: null,
 };
@@ -92,6 +94,7 @@ function setupControls() {
   elements.extractButton.addEventListener("click", startFeatureExtraction);
   elements.trainButton.addEventListener("click", startClassifierTraining);
   elements.refreshAssetsButton.addEventListener("click", refreshAssets);
+  updateModelButtons();
 
   canvas.addEventListener("pointerdown", pointerDown);
   canvas.addEventListener("pointermove", pointerMove);
@@ -264,7 +267,8 @@ function drawLines() {
 }
 
 function drawFaces() {
-  for (const face of app.project.faces) {
+  const faces = [...app.project.faces].sort((left, right) => faceDrawPriority(left) - faceDrawPriority(right));
+  for (const face of faces) {
     const vertices = face.vertex_ids.map(findVertex).filter(Boolean);
     if (vertices.length < 3) continue;
     ctx.beginPath();
@@ -281,6 +285,13 @@ function drawFaces() {
     ctx.fill();
     ctx.stroke();
   }
+}
+
+function faceDrawPriority(face) {
+  if (face.classification_id === "wall") return 0;
+  if (face.classification_id === "building") return 1;
+  if (face.classification_id?.startsWith("roof")) return 2;
+  return 3;
 }
 
 function drawDraft() {
@@ -394,7 +405,7 @@ async function clickWorld(world, screen) {
     if (!app.pendingLine) {
       app.pendingLine = vertex.id;
     } else if (app.pendingLine !== vertex.id) {
-      const line = await addEntity("lines", { vertex_ids: [app.pendingLine, vertex.id] });
+      const line = await addEntity("lines", { vertex_ids: [app.pendingLine, vertex.id], classification_id: app.classification, stroke_width: 8 });
       app.pendingLine = null;
       select({ kind: "lines", id: line.id, entity: line });
     }
@@ -527,31 +538,54 @@ async function redo() {
 }
 
 async function startFeatureExtraction() {
+  if (app.activeJobIds.size) {
+    setJobStatus("A model job is already running");
+    return;
+  }
   try {
     setJobStatus("Starting feature extraction");
     const result = await api("/api/extract-features", { method: "POST", body: "{}" });
+    app.activeJobIds.add(result.job.id);
+    updateModelButtons();
     pollJob(result.job.id);
   } catch (error) {
     setJobStatus(error.message);
+    updateModelButtons();
     console.error(error);
   }
 }
 
 async function startClassifierTraining() {
+  if (app.activeJobIds.size) {
+    setJobStatus("A model job is already running");
+    return;
+  }
   try {
-    setJobStatus("Starting classifier training");
+    setJobStatus("Mapping entire tile");
     const result = await api("/api/train-classifier", { method: "POST", body: "{}" });
+    app.activeJobIds.add(result.job.id);
+    updateModelButtons();
     pollJob(result.job.id);
   } catch (error) {
     setJobStatus(error.message);
+    updateModelButtons();
     console.error(error);
   }
 }
 
 async function pollJob(jobId) {
-  const job = await api(`/api/jobs/${jobId}`);
+  let job;
+  try {
+    job = await api(`/api/jobs/${jobId}`);
+  } catch (error) {
+    finishJob(jobId);
+    setJobStatus(`Job unavailable: ${error.message}`);
+    console.error(error);
+    return;
+  }
   setJobStatus(`${job.type}: ${job.status} - ${job.message}`);
   if (job.status === "completed") {
+    finishJob(jobId);
     await refreshAssets();
     if (job.result?.prediction_image_path) {
       app.layer = "classifier";
@@ -562,10 +596,26 @@ async function pollJob(jobId) {
     return;
   }
   if (job.status === "failed") {
+    finishJob(jobId);
     console.error(job.error);
     return;
   }
-  window.setTimeout(() => pollJob(jobId), 1600);
+  const timer = window.setTimeout(() => pollJob(jobId), 1600);
+  app.jobTimers.set(jobId, timer);
+}
+
+function finishJob(jobId) {
+  const timer = app.jobTimers.get(jobId);
+  if (timer) window.clearTimeout(timer);
+  app.jobTimers.delete(jobId);
+  app.activeJobIds.delete(jobId);
+  updateModelButtons();
+}
+
+function updateModelButtons() {
+  const busy = app.activeJobIds.size > 0;
+  elements.extractButton.disabled = busy;
+  elements.trainButton.disabled = busy;
 }
 
 async function refreshAssets() {
@@ -668,7 +718,9 @@ function renderVertexForm(form, entity) {
 }
 
 function renderLineForm(form, entity) {
+  form.append(selectField("classification_id", "Class", entity.classification_id || "road"));
   form.append(textField("vertex_ids", "Vertices", JSON.stringify(entity.vertex_ids || [], null, 2)));
+  form.append(inputField("stroke_width", "Stroke width", entity.stroke_width ?? 8, "number"));
   form.append(checkboxField("vertical", "Vertical", Boolean(entity.vertical)));
   form.append(checkboxField("horizontal", "Horizontal", Boolean(entity.horizontal)));
   form.append(inputField("length", "Length", entity.length ?? "", "number"));
@@ -707,7 +759,7 @@ async function saveProperties(event) {
 function formPatch(kind, data) {
   const patch = {};
   for (const [key, value] of data.entries()) {
-    if (["x", "y", "width", "height", "u", "v", "length", "altitude"].includes(key)) patch[key] = blankNumber(value);
+    if (["x", "y", "width", "height", "u", "v", "length", "altitude", "stroke_width"].includes(key)) patch[key] = blankNumber(value);
     else if (["properties", "vertex_ids", "subject_ids", "data"].includes(key)) patch[key] = value ? JSON.parse(value) : key.endsWith("ids") ? [] : {};
     else if (["northing", "easting", "accuracy"].includes(key)) {
       patch.geocoords ||= {};

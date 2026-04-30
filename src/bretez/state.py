@@ -290,6 +290,8 @@ class ProjectStore:
             entity.setdefault("properties", {})
         elif collection == "lines":
             entity["vertex_ids"] = list(entity.get("vertex_ids", entity.get("verts", [])))
+            entity.setdefault("classification_id", "road")
+            entity.setdefault("stroke_width", 8.0)
             entity.setdefault("vertical", False)
             entity.setdefault("horizontal", False)
             entity.setdefault("length", None)

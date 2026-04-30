@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import math
+import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from importlib.resources import files
@@ -17,9 +20,9 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field
 
 from bretez.app import FeatureStore, _distance_to_rgb
-from bretez.classifier import DEFAULT_CLASSIFIER_PATH, DEFAULT_PREDICTION_IMAGE_PATH, load_prediction_layer, train_classifier
+from bretez.classifier import DEFAULT_CLASSIFIER_PATH, DEFAULT_PREDICTION_IMAGE_PATH, load_prediction_layer
 from bretez.config import INPUT_IMAGE_DOWNSCALE_FACTOR
-from bretez.extractor import DEFAULT_FEATURES_PATH, extract_features
+from bretez.extractor import DEFAULT_FEATURES_PATH
 from bretez.jobs import JobManager
 from bretez.state import DEFAULT_PROJECT_PATH, ProjectStore
 
@@ -270,11 +273,27 @@ def create_app(
 
     @app.post("/api/extract-features")
     def start_feature_extraction(payload: FeatureExtractionPayload) -> dict[str, Any]:
+        _ensure_no_model_job(jobs)
+
         def run() -> dict[str, Any]:
-            kwargs = payload.model_dump()
-            if not kwargs.get("model_name"):
-                kwargs.pop("model_name")
-            result = extract_features(**kwargs)
+            command = [
+                sys.executable,
+                "-m",
+                "bretez.extractor",
+                "--output",
+                payload.output_path,
+                "--downscale",
+                str(payload.downscale_factor),
+                "--device",
+                payload.device,
+                "--batch-size",
+                str(payload.batch_size),
+            ]
+            if payload.map_image_path:
+                command.extend(["--map-image", payload.map_image_path])
+            if payload.model_name:
+                command.extend(["--model", payload.model_name])
+            result = _run_json_subprocess(command)
             result["assets"] = reload_assets(features=result["output_path"])
             return result
 
@@ -282,18 +301,34 @@ def create_app(
 
     @app.post("/api/train-classifier")
     def start_classifier_training(payload: ClassifierTrainingPayload) -> dict[str, Any]:
+        _ensure_no_model_job(jobs)
+
         def run() -> dict[str, Any]:
             features_for_training = payload.features_path or str(paths["features"] or DEFAULT_FEATURES_PATH)
-            result = train_classifier(
-                project_path=project_path or DEFAULT_PROJECT_PATH,
-                features_path=features_for_training,
-                output_path=payload.output_path,
-                prediction_image_path=payload.prediction_image_path,
-                epochs=payload.epochs,
-                learning_rate=payload.learning_rate,
-                max_samples_per_class=payload.max_samples_per_class,
-                max_samples_per_annotation=payload.max_samples_per_annotation,
-                device=payload.device,
+            result = _run_json_subprocess(
+                [
+                    sys.executable,
+                    "-m",
+                    "bretez.classifier",
+                    "--project",
+                    str(project_path or DEFAULT_PROJECT_PATH),
+                    "--features",
+                    features_for_training,
+                    "--output",
+                    payload.output_path,
+                    "--prediction-image",
+                    payload.prediction_image_path,
+                    "--epochs",
+                    str(payload.epochs),
+                    "--learning-rate",
+                    str(payload.learning_rate),
+                    "--max-samples-per-class",
+                    str(payload.max_samples_per_class),
+                    "--max-samples-per-annotation",
+                    str(payload.max_samples_per_annotation),
+                    "--device",
+                    payload.device,
+                ]
             )
             result["assets"] = reload_assets(features=features_for_training, classifier_image=result["prediction_image_path"])
             return result
@@ -425,6 +460,43 @@ def distance_layer(assets: MappingAssets, world_x: float, world_y: float, tile_s
     rgb = _distance_to_rgb(distance)
     image = Image.fromarray(np.swapaxes(rgb, 0, 1), mode="RGB")
     return RasterLayer("distance", "Feature distance", image, primary.world_width, primary.world_height, tile_size=tile_size, mime_type="image/png")
+
+
+def _ensure_no_model_job(jobs: JobManager) -> None:
+    active_job = jobs.active({"extract_features", "train_classifier"})
+    if active_job is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A model job is already {active_job['status']}: {active_job['type']} ({active_job['id']}).",
+        )
+
+
+def _run_json_subprocess(command: list[str]) -> dict[str, Any]:
+    completed = subprocess.run(command, capture_output=True, text=True)
+    if completed.returncode != 0:
+        failure = f"Command failed with exit code {completed.returncode}."
+        if completed.returncode < 0:
+            failure = f"Command died from signal {-completed.returncode}."
+        details = "\n".join(part for part in (completed.stderr.strip(), completed.stdout.strip()) if part)
+        if details:
+            failure = f"{failure}\n{details[-4000:]}"
+        raise RuntimeError(failure)
+    return _parse_json_object(completed.stdout)
+
+
+def _parse_json_object(output: str) -> dict[str, Any]:
+    decoder = json.JSONDecoder()
+    stripped = output.strip()
+    for index, character in enumerate(stripped):
+        if character != "{":
+            continue
+        try:
+            value, end = decoder.raw_decode(stripped[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and not stripped[index + end :].strip():
+            return value
+    raise RuntimeError(f"Command completed without top-level JSON output: {stripped[-1000:]}")
 
 
 def _json_response(factory: Any) -> JSONResponse:

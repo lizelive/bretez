@@ -36,13 +36,13 @@ The server saves every edit immediately:
 
 The UI supports tiled zoom and pan, classification rectangles, vertices, lines,
 faces, selection, deletion, property editing, undo/redo, and real-time saves.
-The Model controls can start feature extraction, train a classifier, and refresh
-available tile layers without leaving the browser.
+The Model controls can start feature extraction, map the entire tile with the
+classifier, and refresh available tile layers without leaving the browser.
 
 ## Classifier training
 
-Draw rectangle annotations for at least two classes, then train from the saved
-project and DINO features:
+Draw rectangle annotations, labeled lines, or labeled faces for at least two
+classes, then train from the saved project and DINO features:
 
 ```bash
 bretez-train-classifier --project .bretez/project.json --features features.pt

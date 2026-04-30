@@ -186,6 +186,35 @@ def _annotation_samples(
         per_class.setdefault(class_id, []).append(class_samples)
         per_class_labels.setdefault(class_id, []).append(torch.full((sample_count,), label_to_index[class_id], dtype=torch.long))
 
+    vertices = {vertex.get("id"): vertex for vertex in project.get("vertices", [])}
+    for line in project.get("lines", []):
+        class_id = line.get("classification_id")
+        if class_id not in label_to_index:
+            continue
+        points = _line_feature_points(line, vertices, world_width, world_height, feature_width, feature_height)
+        if points.numel() == 0:
+            continue
+        if points.shape[0] > max_samples_per_annotation:
+            indices = torch.randperm(points.shape[0], generator=generator)[:max_samples_per_annotation]
+            points = points[indices]
+        class_samples = torch.nan_to_num(features[points[:, 0], points[:, 1]].float())
+        per_class.setdefault(class_id, []).append(class_samples)
+        per_class_labels.setdefault(class_id, []).append(torch.full((points.shape[0],), label_to_index[class_id], dtype=torch.long))
+
+    for face in project.get("faces", []):
+        class_id = face.get("classification_id")
+        if class_id not in label_to_index:
+            continue
+        points = _face_feature_points(face, vertices, world_width, world_height, feature_width, feature_height)
+        if points.numel() == 0:
+            continue
+        if points.shape[0] > max_samples_per_annotation:
+            indices = torch.randperm(points.shape[0], generator=generator)[:max_samples_per_annotation]
+            points = points[indices]
+        class_samples = torch.nan_to_num(features[points[:, 0], points[:, 1]].float())
+        per_class.setdefault(class_id, []).append(class_samples)
+        per_class_labels.setdefault(class_id, []).append(torch.full((points.shape[0],), label_to_index[class_id], dtype=torch.long))
+
     sampled_features: list[torch.Tensor] = []
     sampled_labels: list[torch.Tensor] = []
     label_counts: dict[str, int] = {}
@@ -201,7 +230,7 @@ def _annotation_samples(
         sampled_labels.append(class_labels)
 
     if not sampled_features:
-        raise ValueError("No classified rectangle annotations overlap the feature grid.")
+        raise ValueError("No classified rectangle annotations, labeled lines, or labeled faces overlap the feature grid.")
     return torch.cat(sampled_features, dim=0), torch.cat(sampled_labels, dim=0), label_counts
 
 
@@ -221,6 +250,116 @@ def _annotation_feature_box(
     x1 = max(0, min(feature_width, math.ceil((right / world_width) * feature_width)))
     y1 = max(0, min(feature_height, math.ceil((bottom / world_height) * feature_height)))
     return x0, y0, x1, y1
+
+
+def _face_feature_points(
+    face: dict[str, Any],
+    vertices: dict[str | None, dict[str, Any]],
+    world_width: float,
+    world_height: float,
+    feature_width: int,
+    feature_height: int,
+) -> torch.Tensor:
+    polygon: list[tuple[float, float]] = []
+    for vertex_id in face.get("vertex_ids", []):
+        vertex = vertices.get(vertex_id)
+        if vertex is None:
+            continue
+        polygon.append(((float(vertex.get("u", 0.0)) / world_width) * feature_width, (float(vertex.get("v", 0.0)) / world_height) * feature_height))
+    if len(polygon) < 3:
+        return torch.empty((0, 2), dtype=torch.long)
+
+    xs = [point[0] for point in polygon]
+    ys = [point[1] for point in polygon]
+    x0 = max(0, min(feature_width, math.floor(min(xs))))
+    x1 = max(0, min(feature_width, math.ceil(max(xs)) + 1))
+    y0 = max(0, min(feature_height, math.floor(min(ys))))
+    y1 = max(0, min(feature_height, math.ceil(max(ys)) + 1))
+    if x1 <= x0 or y1 <= y0:
+        return torch.empty((0, 2), dtype=torch.long)
+
+    feature_xs, feature_ys = torch.meshgrid(torch.arange(x0, x1), torch.arange(y0, y1), indexing="ij")
+    centers = torch.stack((feature_xs.flatten().float() + 0.5, feature_ys.flatten().float() + 0.5), dim=1)
+    mask = _points_in_polygon(centers, polygon)
+    if not bool(mask.any()):
+        return torch.empty((0, 2), dtype=torch.long)
+    return torch.stack((feature_xs.flatten()[mask], feature_ys.flatten()[mask]), dim=1).long()
+
+
+def _line_feature_points(
+    line: dict[str, Any],
+    vertices: dict[str | None, dict[str, Any]],
+    world_width: float,
+    world_height: float,
+    feature_width: int,
+    feature_height: int,
+) -> torch.Tensor:
+    polyline: list[tuple[float, float]] = []
+    for vertex_id in line.get("vertex_ids", []):
+        vertex = vertices.get(vertex_id)
+        if vertex is None:
+            continue
+        polyline.append(((float(vertex.get("u", 0.0)) / world_width) * feature_width, (float(vertex.get("v", 0.0)) / world_height) * feature_height))
+    if len(polyline) < 2:
+        return torch.empty((0, 2), dtype=torch.long)
+
+    world_stroke_width = max(1.0, float(line.get("stroke_width", 8.0)))
+    feature_radius = max((world_stroke_width / max(world_width, 1.0)) * feature_width, (world_stroke_width / max(world_height, 1.0)) * feature_height, 0.75)
+    radius_cells = max(1, math.ceil(feature_radius))
+    sampled: list[torch.Tensor] = []
+    for start, end in zip(polyline, polyline[1:]):
+        segment_points = _segment_feature_points(start, end, radius_cells, feature_width, feature_height)
+        if segment_points.numel():
+            sampled.append(segment_points)
+    if not sampled:
+        return torch.empty((0, 2), dtype=torch.long)
+    points = torch.cat(sampled, dim=0)
+    return torch.unique(points, dim=0)
+
+
+def _segment_feature_points(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    radius_cells: int,
+    feature_width: int,
+    feature_height: int,
+) -> torch.Tensor:
+    x0 = max(0, min(feature_width, math.floor(min(start[0], end[0])) - radius_cells))
+    x1 = max(0, min(feature_width, math.ceil(max(start[0], end[0])) + radius_cells + 1))
+    y0 = max(0, min(feature_height, math.floor(min(start[1], end[1])) - radius_cells))
+    y1 = max(0, min(feature_height, math.ceil(max(start[1], end[1])) + radius_cells + 1))
+    if x1 <= x0 or y1 <= y0:
+        return torch.empty((0, 2), dtype=torch.long)
+
+    feature_xs, feature_ys = torch.meshgrid(torch.arange(x0, x1), torch.arange(y0, y1), indexing="ij")
+    centers = torch.stack((feature_xs.flatten().float() + 0.5, feature_ys.flatten().float() + 0.5), dim=1)
+    start_tensor = torch.tensor(start, dtype=torch.float32)
+    segment = torch.tensor((end[0] - start[0], end[1] - start[1]), dtype=torch.float32)
+    length_squared = float(torch.dot(segment, segment).item())
+    if length_squared <= 1e-12:
+        distances = torch.linalg.vector_norm(centers - start_tensor, dim=1)
+    else:
+        t = ((centers - start_tensor) @ segment / length_squared).clamp(0.0, 1.0)
+        closest = start_tensor + t[:, None] * segment
+        distances = torch.linalg.vector_norm(centers - closest, dim=1)
+    mask = distances <= radius_cells
+    if not bool(mask.any()):
+        return torch.empty((0, 2), dtype=torch.long)
+    return torch.stack((feature_xs.flatten()[mask], feature_ys.flatten()[mask]), dim=1).long()
+
+
+def _points_in_polygon(points: torch.Tensor, polygon: list[tuple[float, float]]) -> torch.Tensor:
+    x = points[:, 0]
+    y = points[:, 1]
+    inside = torch.zeros(points.shape[0], dtype=torch.bool)
+    previous_x, previous_y = polygon[-1]
+    for current_x, current_y in polygon:
+        crosses = ((current_y > y) != (previous_y > y)) & (
+            x < ((previous_x - current_x) * (y - current_y) / ((previous_y - current_y) or 1e-12)) + current_x
+        )
+        inside ^= crosses
+        previous_x, previous_y = current_x, current_y
+    return inside
 
 
 def _metrics(
@@ -276,6 +415,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--prediction-image", default=str(DEFAULT_PREDICTION_IMAGE_PATH), help="Output prediction PNG path.")
     parser.add_argument("--epochs", default=80, type=int, help="Training epochs.")
     parser.add_argument("--learning-rate", default=0.03, type=float, help="Optimizer learning rate.")
+    parser.add_argument("--max-samples-per-class", default=20_000, type=int, help="Maximum feature samples to keep per class.")
+    parser.add_argument("--max-samples-per-annotation", default=4_000, type=int, help="Maximum feature samples to keep per annotation, face, or line.")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="Training device.")
     args = parser.parse_args(argv)
     result = train_classifier(
@@ -285,6 +426,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         prediction_image_path=args.prediction_image,
         epochs=args.epochs,
         learning_rate=args.learning_rate,
+        max_samples_per_class=args.max_samples_per_class,
+        max_samples_per_annotation=args.max_samples_per_annotation,
         device=args.device,
     )
     print(json.dumps(result, indent=2, sort_keys=True))

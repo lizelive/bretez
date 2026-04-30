@@ -41,6 +41,13 @@ class JobManager:
         with self._lock:
             return [dict(job) for job in sorted(self._jobs.values(), key=lambda item: item["created_at"], reverse=True)]
 
+    def active(self, job_types: set[str] | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            for job in self._jobs.values():
+                if job["status"] in {"queued", "running"} and (job_types is None or job["type"] in job_types):
+                    return dict(job)
+        return None
+
     def _run(self, job_id: str, target: Callable[[], dict[str, Any]]) -> None:
         self._update(job_id, status="running", message="Running")
         try:
